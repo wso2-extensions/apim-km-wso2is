@@ -143,7 +143,16 @@ public class TokenMgtUtil {
             IdentityProvider idp = JWTUtils.getResidentIDPForIssuer(claimsSet, tenantDomain);
             // Get certificate from tenant if available in claims.
             Optional<X509Certificate> certificate = JWTUtils.getCertificateFromClaims(jwtClaimsSet);
-            if (certificate.isPresent()) {
+            X509Certificate kidCertificate = null;
+            if (OAuth2Util.isResolveSigningKeyByKIDEnabled()) {
+                // Verify with the key entry of the signing tenant's keystore matching the 'kid', so that tokens
+                // signed with a previous key stay valid after a key rotation. Fall back to the default resolution.
+                kidCertificate = (X509Certificate) OAuth2Util.resolveSigningCertificateByKID(signedJWT.getHeader(),
+                        tenantDomain, null);
+            }
+            if (kidCertificate != null) {
+                x509Certificate = kidCertificate;
+            } else if (certificate.isPresent()) {
                 x509Certificate = certificate.get();
             } else {
                 x509Certificate = JWTUtils.resolveSignerCertificate(idp);
