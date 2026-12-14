@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (https://www.wso2.com)
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -11,7 +11,7 @@
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
+ * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
  */
@@ -252,10 +252,14 @@ public class TokenMgtUtil {
             // Assume entity ID is userId.
             try {
                 String userName = getUserNameFromUserID(entityId, userTenantDomain);
-                if (StringUtils.isBlank(userName)) {
+                if (StringUtils.isBlank(userName)
+                        && !StringUtils.equals(consumerAppTenantDomain, userTenantDomain)) {
                     // if service url is not a tenant aware url, we need to get the tenant domain from the token.
                     userTenantDomain = consumerAppTenantDomain;
                     userName = getUserNameFromUserID(entityId, userTenantDomain);
+                } else if (StringUtils.isBlank(userName) && log.isDebugEnabled()) {
+                    log.debug("User not found in the user tenant domain. Skipping the lookup in the app tenant domain "
+                            + "as it is the same as the user tenant domain.");
                 }
                 if (StringUtils.isNotBlank(userName)) {
                     authenticatedUser = OAuth2Util.getUserFromUserName(userName + "@" + userTenantDomain);

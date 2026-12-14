@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (https://www.wso2.com)
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -11,7 +11,7 @@
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
+ * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
  */
@@ -102,7 +102,17 @@ public class InMemoryTokenProvider implements TokenProvider {
                     log.debug(String.format("Validating JWT access token with expiry: %s", includeExpired));
                 }
             }
-            AuthenticatedUser authenticatedUser = TokenMgtUtil.getAuthenticatedUser(claimsSet);
+            // Look up the OAuthCache before resolving the user.
+            Optional<AccessTokenDO> accessTokenDO = TokenMgtUtil.getTokenDOFromCache(accessTokenIdentifier);
+            if (accessTokenDO.isPresent() && !isCachedTokenUsable(accessTokenDO.get(), consumerKey)) {
+                accessTokenDO = Optional.empty();
+            }
+            AuthenticatedUser authenticatedUser;
+            if (accessTokenDO.isPresent()) {
+                authenticatedUser = accessTokenDO.get().getAuthzUser();
+            } else {
+                authenticatedUser = TokenMgtUtil.getAuthenticatedUser(claimsSet);
+            }
             // validate JWT token signature.
             TokenMgtUtil.validateJWTSignature(signedJWT, claimsSet, authenticatedUser);
             // expiry time verification.
@@ -129,7 +139,6 @@ public class InMemoryTokenProvider implements TokenProvider {
                 }
                 return null; // even if the token is invalid/revoked, we return null if includeExpired is true.
             }
-            Optional<AccessTokenDO> accessTokenDO = TokenMgtUtil.getTokenDOFromCache(accessTokenIdentifier);
             if (accessTokenDO.isPresent()) {
                 validationDataDO = accessTokenDO.get();
                 if (log.isDebugEnabled()) {
@@ -266,6 +275,26 @@ public class InMemoryTokenProvider implements TokenProvider {
             }
         }
         return accessTokenDO;
+    }
+
+    /**
+     * Checks whether an AccessTokenDO found in the OAuthCache can be used to validate the given token without
+     * resolving the user again. The cached entry must belong to the same client and carry the user with a tenant
+     * domain, which is needed to find the signing tenant.
+     *
+     * @param cachedAccessTokenDO AccessTokenDO found in the OAuthCache for the token identifier (JTI)
+     * @param consumerKey         Consumer key (azp claim) of the token being validated
+     * @return True if the cached AccessTokenDO can be used.
+     */
+    private boolean isCachedTokenUsable(AccessTokenDO cachedAccessTokenDO, String consumerKey) {
+
+        AuthenticatedUser cachedUser = cachedAccessTokenDO.getAuthzUser();
+        boolean isUsable = cachedUser != null && StringUtils.isNotBlank(cachedUser.getTenantDomain())
+                && StringUtils.equals(cachedAccessTokenDO.getConsumerKey(), consumerKey);
+        if (!isUsable && log.isDebugEnabled()) {
+            log.debug("Cached access token entry cannot be used for validation. Resolving the user of the token.");
+        }
+        return isUsable;
     }
 
     /**
