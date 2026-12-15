@@ -30,6 +30,7 @@ import org.wso2.carbon.context.PrivilegedCarbonContext;
 import org.wso2.carbon.identity.application.authentication.framework.exception.UserSessionException;
 import org.wso2.carbon.identity.application.authentication.framework.model.AuthenticatedUser;
 import org.wso2.carbon.identity.application.authentication.framework.store.UserSessionStore;
+import org.wso2.carbon.identity.application.authentication.framework.util.FrameworkUtils;
 import org.wso2.carbon.identity.application.common.model.IdentityProvider;
 import org.wso2.carbon.identity.base.IdentityConstants;
 import org.wso2.carbon.identity.core.util.IdentityUtil;
@@ -402,13 +403,8 @@ public class TokenMgtUtil {
     }
 
     /**
-     * Get AccessTokenDO of a JWT access token from the cache.
-     * <p>
-     * OAuthCache keeps an access token in the cache of its user's tenant, both when the token is issued and when it is
-     * added back after a cache miss. {@link #getTokenDOFromCache(String)} reads the cache of the login tenant, which is
-     * the super tenant unless tenanted sessions are enabled, so it never finds the token of a tenant user. Hence this
-     * reads the cache of each tenant that {@link #getAuthenticatedUser(JWTClaimsSet)} looks the user up in: the tenant
-     * of the request, then the tenant of the OAuth app that the token was issued to.
+     * Get AccessTokenDO of a JWT access token from the cache. OAuthCache keeps the token in its user's tenant, so this
+     * reads each tenant that can hold it and returns the first entry found.
      *
      * @param accessTokenIdentifier Identifier (JTI) of the token.
      * @param claimsSet             Claims of the token.
@@ -422,41 +418,123 @@ public class TokenMgtUtil {
             return Optional.empty();
         }
         OAuthCacheKey cacheKey = getOAuthCacheKey(accessTokenIdentifier);
-        for (String tenantDomain : getCacheTenantDomains(claimsSet)) {
-            CacheEntry result = OAuthCache.getInstance().getValueFromCache(cacheKey, tenantDomain);
-            if (result instanceof AccessTokenDO) {
-                if (log.isDebugEnabled()) {
-                    log.debug("Hit OAuthCache for the access token in tenant domain: " + tenantDomain);
-                }
-                return Optional.of((AccessTokenDO) result);
+        Set<String> tenantDomains = getCacheTenantDomains(claimsSet);
+        for (String tenantDomain : tenantDomains) {
+            Optional<AccessTokenDO> accessTokenDO = readTokenDOFromCache(cacheKey, tenantDomain);
+            if (accessTokenDO.isPresent()) {
+                return accessTokenDO;
             }
+        }
+        String appTenantDomain = getAppTenantDomain(claimsSet);
+        if (StringUtils.isNotBlank(appTenantDomain) && !tenantDomains.contains(appTenantDomain)) {
+            return readTokenDOFromCache(cacheKey, appTenantDomain);
         }
         return Optional.empty();
     }
 
     /**
-     * Get the tenants whose cache can hold the token: the tenant of the request and the tenant of the OAuth app that
-     * the token was issued to. The tenant domain claims of the token are not used, as the token signature is not
-     * verified yet.
+     * Read the AccessTokenDO of a token from the OAuthCache of a tenant.
+     *
+     * @param cacheKey     Cache key of the token.
+     * @param tenantDomain Tenant domain whose cache is read.
+     * @return Optional AccessTokenDO
+     */
+    private static Optional<AccessTokenDO> readTokenDOFromCache(OAuthCacheKey cacheKey, String tenantDomain) {
+
+        CacheEntry result = OAuthCache.getInstance().getValueFromCache(cacheKey, tenantDomain);
+        if (result instanceof AccessTokenDO) {
+            if (log.isDebugEnabled()) {
+                log.debug("Hit OAuthCache for the access token in tenant domain: " + tenantDomain);
+            }
+            return Optional.of((AccessTokenDO) result);
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Get the tenants whose cache can hold the token and that are known without a lookup: the tenant of the user when
+     * the token names it, the tenant of the request and the login tenant.
      *
      * @param claimsSet Claims of the token.
      * @return Tenant domains, in lookup order, without duplicates.
-     * @throws IdentityOAuth2Exception If the tenant of the OAuth app cannot be read.
      */
-    private static Set<String> getCacheTenantDomains(JWTClaimsSet claimsSet) throws IdentityOAuth2Exception {
+    private static Set<String> getCacheTenantDomains(JWTClaimsSet claimsSet) {
 
         Set<String> tenantDomains = new LinkedHashSet<>();
-        tenantDomains.add(getTenantDomain());
-        String consumerKey = (String) claimsSet.getClaim(PersistenceConstants.JWTClaim.AUTHORIZATION_PARTY);
-        if (StringUtils.isNotBlank(consumerKey)) {
-            try {
-                tenantDomains.add(OAuth2Util.getTenantDomainOfOauthApp(consumerKey));
-            } catch (InvalidOAuthClientException e) {
-                // The token is rejected when the user is resolved. Only the cache of the app tenant is skipped here.
-                log.debug("OAuth app of the token not found. Skipping the OAuthCache lookup in the app tenant.");
+        addTenantDomain(tenantDomains, getStringClaim(claimsSet, PersistenceConstants.JWTClaim.USER_DOMAIN));
+        addTenantDomain(tenantDomains, getSigningTenantDomainFromRealm(claimsSet));
+        addTenantDomain(tenantDomains, getTenantDomain());
+        addTenantDomain(tenantDomains, getLoginTenantDomain());
+        return tenantDomains;
+    }
+
+    /**
+     * Get the tenant of the OAuth app that the token was issued to: from the app_td claim, or else from the app.
+     *
+     * @param claimsSet Claims of the token.
+     * @return Tenant domain of the app, or null if the token does not name an app or the app is not found.
+     * @throws IdentityOAuth2Exception If the tenant of the OAuth app cannot be read.
+     */
+    private static String getAppTenantDomain(JWTClaimsSet claimsSet) throws IdentityOAuth2Exception {
+
+        String appTenantDomain = getStringClaim(claimsSet, PersistenceConstants.JWTClaim.APP_DOMAIN);
+        if (StringUtils.isNotBlank(appTenantDomain)) {
+            return appTenantDomain;
+        }
+        String consumerKey = getStringClaim(claimsSet, PersistenceConstants.JWTClaim.AUTHORIZATION_PARTY);
+        if (StringUtils.isBlank(consumerKey)) {
+            return null;
+        }
+        try {
+            return OAuth2Util.getTenantDomainOfOauthApp(consumerKey);
+        } catch (InvalidOAuthClientException e) {
+            // Deleted apps skip tenant cache checks, but their tokens remain revoked through the consumer
+            // key's revocation event.
+            log.debug("OAuth app of the token not found. Skipping the OAuthCache lookup in the app tenant.");
+            return null;
+        }
+    }
+
+    /**
+     * Get the signing tenant from the realm claim of the token. The token issuer adds it only when the token is signed
+     * with the key of the user's tenant, so it is the tenant of the user.
+     *
+     * @param claimsSet Claims of the token.
+     * @return Signing tenant domain, or null if the token does not have it.
+     */
+    private static String getSigningTenantDomainFromRealm(JWTClaimsSet claimsSet) {
+
+        Object realm = claimsSet.getClaim(OAuthConstants.OIDCClaims.REALM);
+        if (realm instanceof Map) {
+            Object signingTenantDomain = ((Map<?, ?>) realm).get(OAuthConstants.OIDCClaims.SIGNING_TENANT);
+            if (signingTenantDomain instanceof String) {
+                return (String) signingTenantDomain;
             }
         }
-        return tenantDomains;
+        return null;
+    }
+
+    /**
+     * Get the login tenant, whose cache OAuthCache reads and writes when no tenant is given.
+     *
+     * @return Login tenant domain.
+     */
+    private static String getLoginTenantDomain() {
+
+        return FrameworkUtils.getLoginTenantDomainFromContext();
+    }
+
+    private static String getStringClaim(JWTClaimsSet claimsSet, String claimName) {
+
+        Object value = claimsSet.getClaim(claimName);
+        return value instanceof String ? (String) value : null;
+    }
+
+    private static void addTenantDomain(Set<String> tenantDomains, String tenantDomain) {
+
+        if (StringUtils.isNotBlank(tenantDomain)) {
+            tenantDomains.add(tenantDomain);
+        }
     }
 
     /**

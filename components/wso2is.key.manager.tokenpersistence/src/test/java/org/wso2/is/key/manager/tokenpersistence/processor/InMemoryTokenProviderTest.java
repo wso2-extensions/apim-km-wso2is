@@ -171,6 +171,40 @@ public class InMemoryTokenProviderTest {
         tokenProvider.getVerifiedAccessToken(TOKEN, false);
     }
 
+    @Test
+    public void testIndirectlyRevokedTokenIsRejectedEvenWhenCached() throws Exception {
+
+        // A user or app event, such as deleting the user or the app, revokes the token. The user is no longer
+        // resolved on a cache hit, so this check is what rejects the cached token.
+        AccessTokenDO cachedToken = createCachedToken(CLIENT_ID, createUser(TENANT_DOMAIN));
+        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet)).thenReturn(Optional.of(cachedToken));
+        PowerMockito.when(TokenMgtUtil.isTokenRevokedIndirectly(Mockito.eq(claimsSet),
+                Mockito.same(cachedToken.getAuthzUser()))).thenReturn(true);
+
+        try {
+            tokenProvider.getVerifiedAccessToken(TOKEN, false);
+            Assert.fail("A token revoked by a user or app event must be rejected even when it is cached.");
+        } catch (IllegalArgumentException e) {
+            // Expected: the token is not active.
+        }
+        // The event is checked, and the cache cleared, with the user of the cached entry.
+        PowerMockito.verifyStatic(TokenMgtUtil.class, Mockito.times(1));
+        TokenMgtUtil.isTokenRevokedIndirectly(Mockito.eq(claimsSet), Mockito.same(cachedToken.getAuthzUser()));
+        PowerMockito.verifyStatic(TokenMgtUtil.class, Mockito.never());
+        TokenMgtUtil.getAuthenticatedUser(Mockito.any(JWTClaimsSet.class));
+    }
+
+    @Test
+    public void testIndirectlyRevokedCachedTokenIsNotReturnedWhenExpiredIncluded() throws Exception {
+
+        AccessTokenDO cachedToken = createCachedToken(CLIENT_ID, createUser(TENANT_DOMAIN));
+        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet)).thenReturn(Optional.of(cachedToken));
+        PowerMockito.when(TokenMgtUtil.isTokenRevokedIndirectly(Mockito.eq(claimsSet),
+                Mockito.same(cachedToken.getAuthzUser()))).thenReturn(true);
+
+        Assert.assertNull(tokenProvider.getVerifiedAccessToken(TOKEN, true));
+    }
+
     private AccessTokenDO createCachedToken(String consumerKey, AuthenticatedUser user) {
 
         AccessTokenDO accessTokenDO = new AccessTokenDO();
