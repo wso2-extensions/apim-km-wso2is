@@ -86,7 +86,7 @@ public class InMemoryTokenProviderTest {
         PowerMockito.when(TokenMgtUtil.isRefreshTokenType(claimsSet)).thenReturn(false);
         PowerMockito.when(TokenMgtUtil.getAuthenticatedUser(claimsSet)).thenReturn(resolvedUser);
         PowerMockito.when(TokenMgtUtil.getScopes(Mockito.any())).thenReturn(new String[0]);
-        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI)).thenReturn(Optional.empty());
+        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet)).thenReturn(Optional.empty());
 
         TenantManager tenantManager = Mockito.mock(TenantManager.class);
         Mockito.when(tenantManager.getTenantId(TENANT_DOMAIN)).thenReturn(-1234);
@@ -105,7 +105,7 @@ public class InMemoryTokenProviderTest {
     public void testUsableCachedTokenSkipsUserResolution() throws Exception {
 
         AccessTokenDO cachedToken = createCachedToken(CLIENT_ID, createUser(TENANT_DOMAIN));
-        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI)).thenReturn(Optional.of(cachedToken));
+        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet)).thenReturn(Optional.of(cachedToken));
 
         AccessTokenDO result = tokenProvider.getVerifiedAccessToken(TOKEN, false);
 
@@ -123,7 +123,7 @@ public class InMemoryTokenProviderTest {
     public void testCachedTokenOfAnotherClientResolvesUser() throws Exception {
 
         AccessTokenDO cachedToken = createCachedToken("anotherClientId", createUser(TENANT_DOMAIN));
-        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI)).thenReturn(Optional.of(cachedToken));
+        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet)).thenReturn(Optional.of(cachedToken));
 
         AccessTokenDO result = tokenProvider.getVerifiedAccessToken(TOKEN, false);
 
@@ -138,7 +138,7 @@ public class InMemoryTokenProviderTest {
     public void testCachedTokenWithoutUserTenantResolvesUser() throws Exception {
 
         AccessTokenDO cachedToken = createCachedToken(CLIENT_ID, createUser(null));
-        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI)).thenReturn(Optional.of(cachedToken));
+        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet)).thenReturn(Optional.of(cachedToken));
 
         AccessTokenDO result = tokenProvider.getVerifiedAccessToken(TOKEN, false);
 
@@ -165,7 +165,7 @@ public class InMemoryTokenProviderTest {
     public void testRevokedTokenIsRejectedEvenWhenCached() throws Exception {
 
         AccessTokenDO cachedToken = createCachedToken(CLIENT_ID, createUser(TENANT_DOMAIN));
-        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI)).thenReturn(Optional.of(cachedToken));
+        PowerMockito.when(TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet)).thenReturn(Optional.of(cachedToken));
         PowerMockito.when(TokenMgtUtil.isTokenRevokedDirectly(JTI, CLIENT_ID)).thenReturn(true);
 
         tokenProvider.getVerifiedAccessToken(TOKEN, false);

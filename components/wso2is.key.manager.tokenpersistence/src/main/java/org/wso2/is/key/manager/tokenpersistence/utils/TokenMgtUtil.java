@@ -57,8 +57,10 @@ import java.security.cert.X509Certificate;
 import java.text.ParseException;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Util class for token management related activities.
@@ -397,6 +399,64 @@ public class TokenMgtUtil {
             }
         }
         return Optional.ofNullable(accessTokenDO);
+    }
+
+    /**
+     * Get AccessTokenDO of a JWT access token from the cache.
+     * <p>
+     * OAuthCache keeps an access token in the cache of its user's tenant, both when the token is issued and when it is
+     * added back after a cache miss. {@link #getTokenDOFromCache(String)} reads the cache of the login tenant, which is
+     * the super tenant unless tenanted sessions are enabled, so it never finds the token of a tenant user. Hence this
+     * reads the cache of each tenant that {@link #getAuthenticatedUser(JWTClaimsSet)} looks the user up in: the tenant
+     * of the request, then the tenant of the OAuth app that the token was issued to.
+     *
+     * @param accessTokenIdentifier Identifier (JTI) of the token.
+     * @param claimsSet             Claims of the token.
+     * @return Optional AccessTokenDO
+     * @throws IdentityOAuth2Exception If the tenant of the OAuth app cannot be read.
+     */
+    public static Optional<AccessTokenDO> getTokenDOFromCache(String accessTokenIdentifier, JWTClaimsSet claimsSet)
+            throws IdentityOAuth2Exception {
+
+        if (!OAuthCache.getInstance().isEnabled()) {
+            return Optional.empty();
+        }
+        OAuthCacheKey cacheKey = getOAuthCacheKey(accessTokenIdentifier);
+        for (String tenantDomain : getCacheTenantDomains(claimsSet)) {
+            CacheEntry result = OAuthCache.getInstance().getValueFromCache(cacheKey, tenantDomain);
+            if (result instanceof AccessTokenDO) {
+                if (log.isDebugEnabled()) {
+                    log.debug("Hit OAuthCache for the access token in tenant domain: " + tenantDomain);
+                }
+                return Optional.of((AccessTokenDO) result);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Get the tenants whose cache can hold the token: the tenant of the request and the tenant of the OAuth app that
+     * the token was issued to. The tenant domain claims of the token are not used, as the token signature is not
+     * verified yet.
+     *
+     * @param claimsSet Claims of the token.
+     * @return Tenant domains, in lookup order, without duplicates.
+     * @throws IdentityOAuth2Exception If the tenant of the OAuth app cannot be read.
+     */
+    private static Set<String> getCacheTenantDomains(JWTClaimsSet claimsSet) throws IdentityOAuth2Exception {
+
+        Set<String> tenantDomains = new LinkedHashSet<>();
+        tenantDomains.add(getTenantDomain());
+        String consumerKey = (String) claimsSet.getClaim(PersistenceConstants.JWTClaim.AUTHORIZATION_PARTY);
+        if (StringUtils.isNotBlank(consumerKey)) {
+            try {
+                tenantDomains.add(OAuth2Util.getTenantDomainOfOauthApp(consumerKey));
+            } catch (InvalidOAuthClientException e) {
+                // The token is rejected when the user is resolved. Only the cache of the app tenant is skipped here.
+                log.debug("OAuth app of the token not found. Skipping the OAuthCache lookup in the app tenant.");
+            }
+        }
+        return tenantDomains;
     }
 
     /**

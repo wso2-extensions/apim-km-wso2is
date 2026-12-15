@@ -103,7 +103,7 @@ public class InMemoryTokenProvider implements TokenProvider {
                 }
             }
             // Look up the OAuthCache before resolving the user.
-            Optional<AccessTokenDO> accessTokenDO = TokenMgtUtil.getTokenDOFromCache(accessTokenIdentifier);
+            Optional<AccessTokenDO> accessTokenDO = TokenMgtUtil.getTokenDOFromCache(accessTokenIdentifier, claimsSet);
             if (accessTokenDO.isPresent() && !isCachedTokenUsable(accessTokenDO.get(), consumerKey)) {
                 accessTokenDO = Optional.empty();
             }

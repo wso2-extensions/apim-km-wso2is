@@ -26,12 +26,19 @@ import org.junit.runner.RunWith;
 import org.mockito.Mockito;
 import org.powermock.api.mockito.PowerMockito;
 import org.powermock.core.classloader.annotations.PrepareForTest;
+import org.powermock.core.classloader.annotations.SuppressStaticInitializationFor;
 import org.powermock.modules.junit4.PowerMockRunner;
+import org.powermock.reflect.Whitebox;
 import org.wso2.carbon.identity.application.authentication.framework.exception.UserSessionException;
 import org.wso2.carbon.identity.application.authentication.framework.model.AuthenticatedUser;
 import org.wso2.carbon.identity.application.authentication.framework.store.UserSessionStore;
+import org.wso2.carbon.identity.oauth.cache.OAuthCache;
+import org.wso2.carbon.identity.oauth.cache.OAuthCacheKey;
+import org.wso2.carbon.identity.oauth.common.exception.InvalidOAuthClientException;
 import org.wso2.carbon.identity.oauth2.IdentityOAuth2Exception;
 import org.wso2.carbon.identity.oauth2.OAuth2Constants;
+import org.wso2.carbon.identity.oauth2.model.AccessTokenDO;
+import org.wso2.carbon.identity.oauth2.util.OAuth2Util;
 import org.wso2.carbon.user.core.UserRealm;
 import org.wso2.carbon.user.core.common.AbstractUserStoreManager;
 import org.wso2.carbon.user.core.service.RealmService;
@@ -42,10 +49,12 @@ import org.wso2.is.key.manager.tokenpersistence.internal.ServiceReferenceHolder;
 import java.util.Optional;
 
 /**
- * This class tests the TokenMgtUtil class for resolving federated users from the user session store.
+ * This class tests the TokenMgtUtil class for resolving federated users from the user session store, and for reading
+ * access tokens from the OAuthCache of the right tenant.
  */
 @RunWith(PowerMockRunner.class)
-@PrepareForTest({UserSessionStore.class, TokenMgtUtil.class})
+@PrepareForTest({UserSessionStore.class, TokenMgtUtil.class, OAuth2Util.class})
+@SuppressStaticInitializationFor("org.wso2.carbon.identity.oauth2.util.OAuth2Util")
 public class TokenMgtUtilTest {
 
     private static final String USER_ID = "4b4414e1-916b-4475-aaee-6b0751c29ff6";
@@ -54,6 +63,7 @@ public class TokenMgtUtilTest {
     private static final String OTHER_TENANT_DOMAIN = "example.com";
     private static final String IDP_NAME = "TestIdP";
     private static final String CLIENT_ID = "testClientId";
+    private static final String JTI = "4c7a8f0e-62a1-4d6b-9a39-1d3f0b8e5c21";
 
     private UserSessionStore userSessionStore;
 
@@ -69,6 +79,7 @@ public class TokenMgtUtilTest {
     public void cleanUp() {
 
         ServiceReferenceHolder.getInstance().setRealmService(null);
+        Whitebox.setInternalState(OAuthCache.class, "instance", (OAuthCache) null);
     }
 
     @Test
@@ -169,6 +180,77 @@ public class TokenMgtUtilTest {
         TokenMgtUtil.createFederatedAuthenticatedUser(USER_ID);
     }
 
+    @Test
+    public void testGetTokenDOFromCacheFindsTenantUserTokenInAppTenant() throws Exception {
+
+        // A tenant user calls the userinfo endpoint without a tenant in the URL: the request tenant is the super
+        // tenant, while the token is cached in the tenant of the user, which is also the tenant of the app.
+        OAuthCache oAuthCache = mockOAuthCache(TENANT_DOMAIN, OTHER_TENANT_DOMAIN);
+        AccessTokenDO cachedToken = new AccessTokenDO();
+        Mockito.when(oAuthCache.getValueFromCache(new OAuthCacheKey(JTI), OTHER_TENANT_DOMAIN)).thenReturn(cachedToken);
+
+        Optional<AccessTokenDO> result = TokenMgtUtil.getTokenDOFromCache(JTI, createTokenClaims());
+
+        Assert.assertTrue(result.isPresent());
+        Assert.assertSame(cachedToken, result.get());
+        Mockito.verify(oAuthCache).getValueFromCache(new OAuthCacheKey(JTI), TENANT_DOMAIN);
+        Mockito.verify(oAuthCache).getValueFromCache(new OAuthCacheKey(JTI), OTHER_TENANT_DOMAIN);
+    }
+
+    @Test
+    public void testGetTokenDOFromCacheReadsOnceWhenTenantsMatch() throws Exception {
+
+        OAuthCache oAuthCache = mockOAuthCache(TENANT_DOMAIN, TENANT_DOMAIN);
+        AccessTokenDO cachedToken = new AccessTokenDO();
+        Mockito.when(oAuthCache.getValueFromCache(new OAuthCacheKey(JTI), TENANT_DOMAIN)).thenReturn(cachedToken);
+
+        Optional<AccessTokenDO> result = TokenMgtUtil.getTokenDOFromCache(JTI, createTokenClaims());
+
+        Assert.assertSame(cachedToken, result.orElse(null));
+        Mockito.verify(oAuthCache, Mockito.times(1))
+                .getValueFromCache(Mockito.any(OAuthCacheKey.class), Mockito.anyString());
+    }
+
+    @Test
+    public void testGetTokenDOFromCacheMissesInEveryTenant() throws Exception {
+
+        OAuthCache oAuthCache = mockOAuthCache(TENANT_DOMAIN, OTHER_TENANT_DOMAIN);
+
+        Optional<AccessTokenDO> result = TokenMgtUtil.getTokenDOFromCache(JTI, createTokenClaims());
+
+        Assert.assertFalse(result.isPresent());
+        Mockito.verify(oAuthCache, Mockito.times(2))
+                .getValueFromCache(Mockito.any(OAuthCacheKey.class), Mockito.anyString());
+    }
+
+    @Test
+    public void testGetTokenDOFromCacheSkipsAppTenantOfUnknownClient() throws Exception {
+
+        OAuthCache oAuthCache = mockOAuthCache(TENANT_DOMAIN, null);
+        PowerMockito.when(OAuth2Util.getTenantDomainOfOauthApp(CLIENT_ID))
+                .thenThrow(new InvalidOAuthClientException("Invalid client"));
+
+        Optional<AccessTokenDO> result = TokenMgtUtil.getTokenDOFromCache(JTI, createTokenClaims());
+
+        Assert.assertFalse(result.isPresent());
+        Mockito.verify(oAuthCache, Mockito.times(1)).getValueFromCache(new OAuthCacheKey(JTI), TENANT_DOMAIN);
+        Mockito.verify(oAuthCache, Mockito.times(1))
+                .getValueFromCache(Mockito.any(OAuthCacheKey.class), Mockito.anyString());
+    }
+
+    @Test
+    public void testGetTokenDOFromCacheWhenCacheDisabled() throws Exception {
+
+        OAuthCache oAuthCache = mockOAuthCache(TENANT_DOMAIN, OTHER_TENANT_DOMAIN);
+        Mockito.when(oAuthCache.isEnabled()).thenReturn(false);
+
+        Optional<AccessTokenDO> result = TokenMgtUtil.getTokenDOFromCache(JTI, createTokenClaims());
+
+        Assert.assertFalse(result.isPresent());
+        Mockito.verify(oAuthCache, Mockito.never())
+                .getValueFromCache(Mockito.any(OAuthCacheKey.class), Mockito.anyString());
+    }
+
     private AuthenticatedUser createSessionUser(String userStoreDomain) {
 
         AuthenticatedUser sessionUser = new AuthenticatedUser();
@@ -200,6 +282,32 @@ public class TokenMgtUtilTest {
         PowerMockito.spy(TokenMgtUtil.class);
         PowerMockito.doReturn(Optional.empty()).when(TokenMgtUtil.class, "getOAuthApp", USER_ID);
         return userStoreManager;
+    }
+
+    /**
+     * Mocks an enabled OAuthCache with no entries, the tenant of the request and the tenant of the OAuth app.
+     */
+    private OAuthCache mockOAuthCache(String requestTenantDomain, String appTenantDomain) throws Exception {
+
+        OAuthCache oAuthCache = Mockito.mock(OAuthCache.class);
+        Mockito.when(oAuthCache.isEnabled()).thenReturn(true);
+        // OAuthCache cannot be prepared by PowerMock, so the mock is set as its singleton instance.
+        Whitebox.setInternalState(OAuthCache.class, "instance", oAuthCache);
+        PowerMockito.mockStatic(OAuth2Util.class);
+        PowerMockito.when(OAuth2Util.getTenantDomainOfOauthApp(CLIENT_ID)).thenReturn(appTenantDomain);
+        PowerMockito.spy(TokenMgtUtil.class);
+        PowerMockito.doReturn(requestTenantDomain).when(TokenMgtUtil.class, "getTenantDomain");
+        return oAuthCache;
+    }
+
+    private JWTClaimsSet createTokenClaims() {
+
+        return new JWTClaimsSet.Builder()
+                .jwtID(JTI)
+                .subject(USER_ID)
+                .claim(PersistenceConstants.JWTClaim.AUTHORIZATION_PARTY, CLIENT_ID)
+                .claim(OAuth2Constants.ENTITY_ID, USER_ID)
+                .build();
     }
 
     private JWTClaimsSet createFederatedUserClaims(String appTenantDomain, String userTenantDomain) {
