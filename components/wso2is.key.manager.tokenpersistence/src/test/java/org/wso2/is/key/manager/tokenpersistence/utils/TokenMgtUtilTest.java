@@ -18,6 +18,7 @@
 package org.wso2.is.key.manager.tokenpersistence.utils;
 
 import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -32,6 +33,7 @@ import org.powermock.reflect.Whitebox;
 import org.wso2.carbon.identity.application.authentication.framework.exception.UserSessionException;
 import org.wso2.carbon.identity.application.authentication.framework.model.AuthenticatedUser;
 import org.wso2.carbon.identity.application.authentication.framework.store.UserSessionStore;
+import org.wso2.carbon.identity.base.IdentityRuntimeException;
 import org.wso2.carbon.identity.oauth.OAuthUtil;
 import org.wso2.carbon.identity.oauth.cache.OAuthCache;
 import org.wso2.carbon.identity.oauth.cache.OAuthCacheKey;
@@ -40,7 +42,9 @@ import org.wso2.carbon.identity.oauth.common.exception.InvalidOAuthClientExcepti
 import org.wso2.carbon.identity.oauth2.IdentityOAuth2Exception;
 import org.wso2.carbon.identity.oauth2.OAuth2Constants;
 import org.wso2.carbon.identity.oauth2.model.AccessTokenDO;
+import org.wso2.carbon.identity.oauth2.util.JWTUtils;
 import org.wso2.carbon.identity.oauth2.util.OAuth2Util;
+import org.wso2.carbon.user.api.UserStoreException;
 import org.wso2.carbon.user.core.UserRealm;
 import org.wso2.carbon.user.core.common.AbstractUserStoreManager;
 import org.wso2.carbon.user.core.service.RealmService;
@@ -58,7 +62,7 @@ import java.util.Optional;
  * access tokens from the OAuthCache of the right tenant.
  */
 @RunWith(PowerMockRunner.class)
-@PrepareForTest({UserSessionStore.class, TokenMgtUtil.class, OAuth2Util.class, OAuthUtil.class})
+@PrepareForTest({UserSessionStore.class, TokenMgtUtil.class, OAuth2Util.class, OAuthUtil.class, JWTUtils.class})
 @SuppressStaticInitializationFor({"org.wso2.carbon.identity.oauth2.util.OAuth2Util",
         "org.wso2.carbon.identity.oauth.OAuthUtil"})
 public class TokenMgtUtilTest {
@@ -67,6 +71,7 @@ public class TokenMgtUtilTest {
     private static final String USER_NAME = "user1@example.com";
     private static final String TENANT_DOMAIN = "carbon.super";
     private static final String OTHER_TENANT_DOMAIN = "example.com";
+    private static final String UNKNOWN_TENANT_DOMAIN = "unknown.example.org";
     private static final String IDP_NAME = "TestIdP";
     private static final String CLIENT_ID = "testClientId";
     private static final String JTI = "4c7a8f0e-62a1-4d6b-9a39-1d3f0b8e5c21";
@@ -118,6 +123,35 @@ public class TokenMgtUtilTest {
         Mockito.verify(userStoreManager, Mockito.times(2)).getUserNameFromUserID(USER_ID);
         Assert.assertTrue(authenticatedUser.isFederatedUser());
         Assert.assertEquals(USER_NAME, authenticatedUser.getUserName());
+    }
+
+    @Test
+    public void testGetAuthenticatedUserRejectsUserTenantThatDoesNotExist() throws Exception {
+
+        // The user_td claim is not verified yet when the user is resolved, so it can name a tenant that does not
+        // exist. The token is rejected instead of failing with a NullPointerException.
+        mockUserStoreWithoutUser();
+        Mockito.when(ServiceReferenceHolder.getInstance().getRealmService().getTenantManager()
+                .getTenantId(UNKNOWN_TENANT_DOMAIN)).thenReturn(-1);
+
+        try {
+            TokenMgtUtil.getAuthenticatedUser(createFederatedUserClaims(TENANT_DOMAIN, UNKNOWN_TENANT_DOMAIN));
+            Assert.fail("A token whose user tenant does not exist must be rejected.");
+        } catch (IdentityOAuth2Exception e) {
+            Assert.assertTrue(e.getCause() instanceof UserStoreException);
+            Assert.assertTrue(e.getCause().getMessage().contains(UNKNOWN_TENANT_DOMAIN));
+        }
+    }
+
+    @Test(expected = IdentityOAuth2Exception.class)
+    public void testGetAuthenticatedUserRejectsUserTenantWithoutRealm() throws Exception {
+
+        mockUserStoreWithoutUser();
+        RealmService realmService = ServiceReferenceHolder.getInstance().getRealmService();
+        Mockito.when(realmService.getTenantManager().getTenantId(UNKNOWN_TENANT_DOMAIN)).thenReturn(2);
+        Mockito.when(realmService.getTenantUserRealm(2)).thenReturn(null);
+
+        TokenMgtUtil.getAuthenticatedUser(createFederatedUserClaims(TENANT_DOMAIN, UNKNOWN_TENANT_DOMAIN));
     }
 
     @Test
@@ -325,6 +359,74 @@ public class TokenMgtUtilTest {
 
         Assert.assertSame(cachedToken, result.orElse(null));
         verifyAppNotLookedUp();
+    }
+
+    @Test
+    public void testGetTokenDOFromCacheSkipsTenantThatDoesNotExist() throws Exception {
+
+        // The user_td claim can name a tenant that does not exist, as the token is not verified yet. Its cache is
+        // skipped and the other tenants are still read.
+        OAuthCache oAuthCache = mockOAuthCache(TENANT_DOMAIN, TENANT_DOMAIN);
+        Mockito.when(oAuthCache.getValueFromCache(new OAuthCacheKey(JTI), UNKNOWN_TENANT_DOMAIN))
+                .thenThrow(IdentityRuntimeException.error("Invalid tenant domain " + UNKNOWN_TENANT_DOMAIN));
+        AccessTokenDO cachedToken = new AccessTokenDO();
+        Mockito.when(oAuthCache.getValueFromCache(new OAuthCacheKey(JTI), TENANT_DOMAIN)).thenReturn(cachedToken);
+        JWTClaimsSet claimsSet = new JWTClaimsSet.Builder(createTokenClaims())
+                .claim(PersistenceConstants.JWTClaim.USER_DOMAIN, UNKNOWN_TENANT_DOMAIN)
+                .build();
+
+        Optional<AccessTokenDO> result = TokenMgtUtil.getTokenDOFromCache(JTI, claimsSet);
+
+        Assert.assertSame(cachedToken, result.orElse(null));
+        Mockito.verify(oAuthCache).getValueFromCache(new OAuthCacheKey(JTI), UNKNOWN_TENANT_DOMAIN);
+        Mockito.verify(oAuthCache).getValueFromCache(new OAuthCacheKey(JTI), TENANT_DOMAIN);
+    }
+
+    @Test
+    public void testGetSigningTenantDomainReadsRealmOfAnyMapType() throws Exception {
+
+        // The JWT parser can return the realm claim as a Map that is not a HashMap (gson's LinkedTreeMap in API-M
+        // 4.7.0). It is read without a ClassCastException.
+        JWTClaimsSet claimsSet = new JWTClaimsSet.Builder(createTokenClaims())
+                .claim(OAuthConstants.OIDCClaims.REALM,
+                        Collections.singletonMap(OAuthConstants.OIDCClaims.SIGNING_TENANT, OTHER_TENANT_DOMAIN))
+                .build();
+
+        Assert.assertEquals(OTHER_TENANT_DOMAIN, TokenMgtUtil.getSigningTenantDomain(claimsSet, null));
+    }
+
+    @Test
+    public void testGetSigningTenantDomainReadsTenantOfRealm() throws Exception {
+
+        JWTClaimsSet claimsSet = new JWTClaimsSet.Builder(createTokenClaims())
+                .claim(OAuthConstants.OIDCClaims.REALM,
+                        Collections.singletonMap(OAuthConstants.OIDCClaims.TENANT, OTHER_TENANT_DOMAIN))
+                .build();
+
+        Assert.assertEquals(OTHER_TENANT_DOMAIN, TokenMgtUtil.getSigningTenantDomain(claimsSet, null));
+    }
+
+    @Test
+    public void testValidateJWTSignatureRejectsSigningTenantThatDoesNotExist() throws Exception {
+
+        // With the realm claim read, a signing tenant that does not exist is rejected as an invalid token instead of
+        // failing with an unchecked exception.
+        JWTClaimsSet claimsSet = new JWTClaimsSet.Builder(createTokenClaims())
+                .claim(OAuthConstants.OIDCClaims.REALM,
+                        Collections.singletonMap(OAuthConstants.OIDCClaims.SIGNING_TENANT, UNKNOWN_TENANT_DOMAIN))
+                .build();
+        SignedJWT signedJWT = Mockito.mock(SignedJWT.class);
+        Mockito.when(signedJWT.getJWTClaimsSet()).thenReturn(claimsSet);
+        PowerMockito.mockStatic(JWTUtils.class);
+        PowerMockito.when(JWTUtils.getResidentIDPForIssuer(claimsSet, UNKNOWN_TENANT_DOMAIN))
+                .thenThrow(IdentityRuntimeException.error("Invalid tenant domain " + UNKNOWN_TENANT_DOMAIN));
+
+        try {
+            TokenMgtUtil.validateJWTSignature(signedJWT, claimsSet, null);
+            Assert.fail("A token whose signing tenant does not exist must be rejected.");
+        } catch (IdentityOAuth2Exception e) {
+            Assert.assertTrue(e.getCause() instanceof IdentityRuntimeException);
+        }
     }
 
     @Test

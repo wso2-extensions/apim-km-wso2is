@@ -22,7 +22,6 @@ import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import org.apache.commons.codec.digest.DigestUtils;
-import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -33,6 +32,7 @@ import org.wso2.carbon.identity.application.authentication.framework.store.UserS
 import org.wso2.carbon.identity.application.authentication.framework.util.FrameworkUtils;
 import org.wso2.carbon.identity.application.common.model.IdentityProvider;
 import org.wso2.carbon.identity.base.IdentityConstants;
+import org.wso2.carbon.identity.base.IdentityRuntimeException;
 import org.wso2.carbon.identity.core.util.IdentityUtil;
 import org.wso2.carbon.identity.oauth.OAuthUtil;
 import org.wso2.carbon.identity.oauth.cache.CacheEntry;
@@ -47,6 +47,7 @@ import org.wso2.carbon.identity.oauth2.OAuth2Constants;
 import org.wso2.carbon.identity.oauth2.model.AccessTokenDO;
 import org.wso2.carbon.identity.oauth2.util.JWTUtils;
 import org.wso2.carbon.identity.oauth2.util.OAuth2Util;
+import org.wso2.carbon.user.api.UserRealm;
 import org.wso2.carbon.user.api.UserStoreException;
 import org.wso2.carbon.user.core.common.AbstractUserStoreManager;
 import org.wso2.carbon.user.core.service.RealmService;
@@ -57,7 +58,6 @@ import org.wso2.is.key.manager.tokenpersistence.internal.ServiceReferenceHolder;
 import java.security.cert.X509Certificate;
 import java.text.ParseException;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
@@ -143,7 +143,13 @@ public class TokenMgtUtil {
             X509Certificate x509Certificate;
             JWTClaimsSet jwtClaimsSet = signedJWT.getJWTClaimsSet();
             String tenantDomain = TokenMgtUtil.getSigningTenantDomain(claimsSet, authenticatedUser);
-            IdentityProvider idp = JWTUtils.getResidentIDPForIssuer(claimsSet, tenantDomain);
+            IdentityProvider idp;
+            try {
+                idp = JWTUtils.getResidentIDPForIssuer(claimsSet, tenantDomain);
+            } catch (IdentityRuntimeException e) {
+                // The signing tenant can come from the realm claim of a token that is not verified yet.
+                throw new IdentityOAuth2Exception("Cannot resolve the signing tenant domain: " + tenantDomain, e);
+            }
             // Get certificate from tenant if available in claims.
             Optional<X509Certificate> certificate = JWTUtils.getCertificateFromClaims(jwtClaimsSet);
             if (certificate.isPresent()) {
@@ -284,8 +290,13 @@ public class TokenMgtUtil {
 
         RealmService realmService = ServiceReferenceHolder.getInstance().getRealmService();
         int tenantId = realmService.getTenantManager().getTenantId(tenantDomain);
-        AbstractUserStoreManager userStoreManager = (AbstractUserStoreManager) realmService
-                .getTenantUserRealm(tenantId).getUserStoreManager();
+        // The tenant can come from a claim of a token that is not verified yet. Reject a tenant that does not exist.
+        UserRealm userRealm = tenantId == MultitenantConstants.INVALID_TENANT_ID ? null
+                : realmService.getTenantUserRealm(tenantId);
+        if (userRealm == null) {
+            throw new UserStoreException("Cannot find the user realm of tenant domain: " + tenantDomain);
+        }
+        AbstractUserStoreManager userStoreManager = (AbstractUserStoreManager) userRealm.getUserStoreManager();
         return userStoreManager.getUserNameFromUserID(userId);
     }
 
@@ -382,7 +393,10 @@ public class TokenMgtUtil {
      *
      * @param accessTokenIdentifier Identifier
      * @return Optional AccessTokenDO
+     * @deprecated This reads only the cache of the login tenant. Use
+     * {@link #getTokenDOFromCache(String, JWTClaimsSet)}, which reads each tenant that can hold the token.
      */
+    @Deprecated
     public static Optional<AccessTokenDO> getTokenDOFromCache(String accessTokenIdentifier) {
 
         AccessTokenDO accessTokenDO = null;
@@ -441,7 +455,17 @@ public class TokenMgtUtil {
      */
     private static Optional<AccessTokenDO> readTokenDOFromCache(OAuthCacheKey cacheKey, String tenantDomain) {
 
-        CacheEntry result = OAuthCache.getInstance().getValueFromCache(cacheKey, tenantDomain);
+        CacheEntry result;
+        try {
+            result = OAuthCache.getInstance().getValueFromCache(cacheKey, tenantDomain);
+        } catch (IdentityRuntimeException e) {
+            // The tenant can come from a claim of a token that is not verified yet, and may not exist.
+            if (log.isDebugEnabled()) {
+                log.debug("Skipping the OAuthCache lookup in tenant domain: " + tenantDomain
+                        + " as the tenant cannot be resolved.");
+            }
+            return Optional.empty();
+        }
         if (result instanceof AccessTokenDO) {
             if (log.isDebugEnabled()) {
                 log.debug("Hit OAuthCache for the access token in tenant domain: " + tenantDomain);
@@ -462,7 +486,7 @@ public class TokenMgtUtil {
 
         Set<String> tenantDomains = new LinkedHashSet<>();
         addTenantDomain(tenantDomains, getStringClaim(claimsSet, PersistenceConstants.JWTClaim.USER_DOMAIN));
-        addTenantDomain(tenantDomains, getSigningTenantDomainFromRealm(claimsSet));
+        addTenantDomain(tenantDomains, getRealmClaimValue(claimsSet, OAuthConstants.OIDCClaims.SIGNING_TENANT));
         addTenantDomain(tenantDomains, getTenantDomain());
         addTenantDomain(tenantDomains, getLoginTenantDomain());
         return tenantDomains;
@@ -496,19 +520,20 @@ public class TokenMgtUtil {
     }
 
     /**
-     * Get the signing tenant from the realm claim of the token. The token issuer adds it only when the token is signed
-     * with the key of the user's tenant, so it is the tenant of the user.
+     * Get a value of the realm claim of the token. The JWT parser can return the realm claim as any Map
+     * implementation, so it is not cast to a specific one.
      *
      * @param claimsSet Claims of the token.
-     * @return Signing tenant domain, or null if the token does not have it.
+     * @param key       Key in the realm claim, such as signing_tenant.
+     * @return The value, or null if the token does not have it.
      */
-    private static String getSigningTenantDomainFromRealm(JWTClaimsSet claimsSet) {
+    private static String getRealmClaimValue(JWTClaimsSet claimsSet, String key) {
 
         Object realm = claimsSet.getClaim(OAuthConstants.OIDCClaims.REALM);
         if (realm instanceof Map) {
-            Object signingTenantDomain = ((Map<?, ?>) realm).get(OAuthConstants.OIDCClaims.SIGNING_TENANT);
-            if (signingTenantDomain instanceof String) {
-                return (String) signingTenantDomain;
+            Object value = ((Map<?, ?>) realm).get(key);
+            if (value instanceof String) {
+                return (String) value;
             }
         }
         return null;
@@ -692,19 +717,19 @@ public class TokenMgtUtil {
     public static String getSigningTenantDomain(JWTClaimsSet claimsSet, AuthenticatedUser authenticatedUser)
             throws IdentityOAuth2Exception {
 
-        Map<String, String> realm = (HashMap) claimsSet.getClaim(OAuthConstants.OIDCClaims.REALM);
-        if (MapUtils.isNotEmpty(realm)) {
-            if (realm.get(OAuthConstants.OIDCClaims.SIGNING_TENANT) != null) {
-                if (log.isDebugEnabled()) {
-                    log.debug("Getting signing tenant domain from JWT's 'signing_tenant' claim.");
-                }
-                return realm.get(OAuthConstants.OIDCClaims.SIGNING_TENANT);
-            } else if (realm.get(OAuthConstants.OIDCClaims.TENANT) != null) {
-                if (log.isDebugEnabled()) {
-                    log.debug("Getting signing tenant domain from JWT's 'tenant' claim.");
-                }
-                return realm.get(OAuthConstants.OIDCClaims.TENANT);
+        String signingTenantDomain = getRealmClaimValue(claimsSet, OAuthConstants.OIDCClaims.SIGNING_TENANT);
+        if (signingTenantDomain != null) {
+            if (log.isDebugEnabled()) {
+                log.debug("Getting signing tenant domain from JWT's 'signing_tenant' claim.");
             }
+            return signingTenantDomain;
+        }
+        String realmTenantDomain = getRealmClaimValue(claimsSet, OAuthConstants.OIDCClaims.TENANT);
+        if (realmTenantDomain != null) {
+            if (log.isDebugEnabled()) {
+                log.debug("Getting signing tenant domain from JWT's 'tenant' claim.");
+            }
+            return realmTenantDomain;
         }
         String consumerKey = (String) claimsSet.getClaim(PersistenceConstants.JWTClaim.AUTHORIZATION_PARTY);
         if (consumerKey == null) {
