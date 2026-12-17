@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (https://www.wso2.com)
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -11,7 +11,7 @@
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
+ * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
  */
@@ -115,6 +115,68 @@ public class DBInvalidTokenPersistence implements InvalidTokenPersistenceService
             throw new IdentityOAuth2Exception(String.format("Failed to add invalid token for consumer key: %s with "
                     + "expiry time: %s", consumerKey, expiryTime), e);
         }
+    }
+
+    @Override
+    public boolean addInvalidTokenIfAbsent(String id, String token, String consumerKey, Long expiryTime)
+            throws IdentityOAuth2Exception {
+
+        if (log.isDebugEnabled()) {
+            log.debug(String.format("Insert invalid token with id: %s for consumer key: %s with expiry time: %s", id,
+                    consumerKey, expiryTime));
+        }
+        try (Connection connection = IdentityDatabaseUtil.getDBConnection(true)) {
+            try (PreparedStatement preparedStatement = connection.prepareStatement(SQLQueries.INSERT_INVALID_TOKEN)) {
+                preparedStatement.setString(1, id);
+                preparedStatement.setString(2, token);
+                preparedStatement.setString(3, consumerKey);
+                preparedStatement.setTimestamp(4, new Timestamp(expiryTime),
+                        Calendar.getInstance(TimeZone.getTimeZone(PersistenceConstants.UTC)));
+                preparedStatement.executeUpdate();
+                IdentityDatabaseUtil.commitTransaction(connection);
+                return true;
+            } catch (SQLException e) {
+                IdentityDatabaseUtil.rollbackTransaction(connection);
+                if (isUniqueConstraintViolation(e)) {
+                    if (log.isDebugEnabled()) {
+                        log.debug(String.format("Invalid token with id: %s already exists for consumer key: %s", id,
+                                consumerKey));
+                    }
+                    return false;
+                }
+                throw new IdentityOAuth2Exception(String.format("Failed to add invalid token with id: %s for consumer "
+                        + "key: %s", id, consumerKey), e);
+            }
+        } catch (SQLException e) {
+            throw new IdentityOAuth2Exception(String.format("Failed to add invalid token with id: %s for consumer "
+                    + "key: %s", id, consumerKey), e);
+        }
+    }
+
+    @Override
+    public void removeInvalidToken(String id) throws IdentityOAuth2Exception {
+
+        if (log.isDebugEnabled()) {
+            log.debug(String.format("Remove invalid token with id: %s", id));
+        }
+        try (Connection connection = IdentityDatabaseUtil.getDBConnection(true)) {
+            try (PreparedStatement preparedStatement = connection.prepareStatement(SQLQueries.DELETE_INVALID_TOKEN)) {
+                preparedStatement.setString(1, id);
+                preparedStatement.executeUpdate();
+                IdentityDatabaseUtil.commitTransaction(connection);
+            } catch (SQLException e) {
+                IdentityDatabaseUtil.rollbackTransaction(connection);
+                throw new IdentityOAuth2Exception(String.format("Failed to remove invalid token with id: %s", id), e);
+            }
+        } catch (SQLException e) {
+            throw new IdentityOAuth2Exception(String.format("Failed to remove invalid token with id: %s", id), e);
+        }
+    }
+
+    private boolean isUniqueConstraintViolation(SQLException e) {
+
+        return e instanceof SQLIntegrityConstraintViolationException
+                || (e.getSQLState() != null && e.getSQLState().startsWith("23"));
     }
 
     @Override

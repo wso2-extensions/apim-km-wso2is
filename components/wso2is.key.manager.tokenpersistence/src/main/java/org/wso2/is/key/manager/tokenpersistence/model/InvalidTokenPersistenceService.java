@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (https://www.wso2.com)
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -11,7 +11,7 @@
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
+ * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
  */
@@ -46,6 +46,34 @@ public interface InvalidTokenPersistenceService {
      * @throws IdentityOAuth2Exception If an error occurs while marking the token as invalid.
      */
     void addInvalidToken(String token, String consumerKey, Long expiryTime) throws IdentityOAuth2Exception;
+
+    /**
+     * Mark a token as invalid using the given id, only if no invalid token entry exists with the same id. Used to lock
+     * a refresh token so that only one refresh grant request can use it.
+     *
+     * @param id          Unique id of the invalid token entry.
+     * @param token       The token to mark as invalid.
+     * @param consumerKey The consumer key associated with the token.
+     * @param expiryTime  The expiry time set for the token during generation.
+     * @return {@code true} if the entry was added, {@code false} if an entry with the same id already exists.
+     * @throws IdentityOAuth2Exception If an error occurs while marking the token as invalid.
+     */
+    default boolean addInvalidTokenIfAbsent(String id, String token, String consumerKey, Long expiryTime)
+            throws IdentityOAuth2Exception {
+
+        addInvalidToken(token, consumerKey, expiryTime);
+        return true;
+    }
+
+    /**
+     * Remove an invalid token entry added with {@link #addInvalidTokenIfAbsent(String, String, String, Long)}.
+     *
+     * @param id Unique id of the invalid token entry.
+     * @throws IdentityOAuth2Exception If an error occurs while removing the entry.
+     */
+    default void removeInvalidToken(String id) throws IdentityOAuth2Exception {
+
+    }
 
     /**
      * Check if a token has been revoked as a result of any changes in the consumer app associated with the token

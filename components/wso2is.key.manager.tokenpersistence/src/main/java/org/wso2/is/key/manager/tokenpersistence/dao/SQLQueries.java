@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (https://www.wso2.com).
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -11,7 +11,7 @@
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
+ * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
  */
@@ -27,6 +27,7 @@ public class SQLQueries {
             + "CONSUMER_KEY = ? ";
     public static final String INSERT_INVALID_TOKEN = "INSERT INTO IDN_INVALID_TOKENS (UUID, TOKEN_IDENTIFIER, "
             + "CONSUMER_KEY, EXPIRY_TIMESTAMP) VALUES (?,?,?,?)";
+    public static final String DELETE_INVALID_TOKEN = "DELETE FROM IDN_INVALID_TOKENS WHERE UUID = ?";
     public static final String IS_APP_REVOKED_EVENT = "SELECT 1 "
             + "FROM IDN_APP_REVOKED_EVENT WHERE CONSUMER_KEY = ? AND TIME_REVOKED >= ?";
     public static final String INSERT_APP_REVOKED_EVENT = "INSERT INTO IDN_APP_REVOKED_EVENT "

@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (https://www.wso2.com)
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -11,7 +11,7 @@
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
+ * KIND, either express or implied.  See the License for the
  * specific language governing permissions and limitations
  * under the License.
  */
@@ -30,6 +30,7 @@ import org.wso2.carbon.identity.oauth.cache.AuthorizationGrantCacheKey;
 import org.wso2.carbon.identity.oauth.common.OAuthConstants;
 import org.wso2.carbon.identity.oauth.config.OAuthServerConfiguration;
 import org.wso2.carbon.identity.oauth.dao.OAuthAppDO;
+import org.wso2.carbon.identity.oauth.tokenprocessor.DefaultRefreshTokenGrantProcessor;
 import org.wso2.carbon.identity.oauth.tokenprocessor.RefreshTokenGrantProcessor;
 import org.wso2.carbon.identity.oauth2.IdentityOAuth2Exception;
 import org.wso2.carbon.identity.oauth2.OAuth2Constants;
@@ -45,6 +46,7 @@ import org.wso2.is.key.manager.tokenpersistence.PersistenceConstants;
 import org.wso2.is.key.manager.tokenpersistence.internal.ServiceReferenceHolder;
 import org.wso2.is.key.manager.tokenpersistence.utils.TokenMgtUtil;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.util.Date;
 import java.util.Optional;
@@ -59,6 +61,11 @@ import java.util.concurrent.TimeUnit;
 public class InMemoryRefreshTokenGrantProcessor implements RefreshTokenGrantProcessor {
 
     private static final Log log = LogFactory.getLog(InMemoryRefreshTokenGrantProcessor.class);
+    static final String REFRESH_TOKEN_LOCK_ID = "InMemoryRefreshTokenLockId";
+    private static final String REFRESH_TOKEN_LOCK_ID_PREFIX = "refresh-token-lock:";
+    // Refresh tokens issued before token persistence was disabled are still stored in the access token table.
+    private final RefreshTokenGrantProcessor persistedRefreshTokenGrantProcessor =
+            new DefaultRefreshTokenGrantProcessor();
 
     @Override
     public RefreshTokenValidationDataDO validateRefreshToken(OAuthTokenReqMessageContext tokenReqMessageContext)
@@ -108,7 +115,12 @@ public class InMemoryRefreshTokenGrantProcessor implements RefreshTokenGrantProc
             // OAuthApp will be retrieved from cache internally.
             Optional<OAuthAppDO> oAuthAppDO = TokenMgtUtil.getOAuthApp(tokenReq.getClientId());
             if (oAuthAppDO.isPresent()) {
-                if (isRenewRefreshToken(oAuthAppDO.get().getRenewRefreshTokenEnabled())) {
+                if (tokenReqMessageContext.getProperty(REFRESH_TOKEN_LOCK_ID) != null) {
+                    // The old refresh token was already marked as invalid when it was locked for this request.
+                    if (log.isDebugEnabled()) {
+                        log.debug("Previous refresh token is already invalidated by the refresh token lock.");
+                    }
+                } else if (isRenewRefreshToken(oAuthAppDO.get().getRenewRefreshTokenEnabled())) {
                     // Make the old refresh token inactive and persist it.
                     ServiceReferenceHolder.getInstance().getInvalidTokenPersistenceService()
                             .addInvalidToken(oldRefreshToken.getRefreshToken(), clientId, tokenExpirationTime);
@@ -153,6 +165,69 @@ public class InMemoryRefreshTokenGrantProcessor implements RefreshTokenGrantProc
                                         String userStoreDomain) {
 
         return true;
+    }
+
+    @Override
+    public boolean lockRefreshToken(OAuthTokenReqMessageContext tokReqMsgCtx,
+                                    RefreshTokenValidationDataDO validationBean, String userStoreDomain)
+            throws IdentityOAuth2Exception {
+
+        if (isPersistedRefreshToken(validationBean)) {
+            return persistedRefreshTokenGrantProcessor.lockRefreshToken(tokReqMsgCtx, validationBean,
+                    userStoreDomain);
+        }
+        String clientId = tokReqMsgCtx.getOauth2AccessTokenReqDTO().getClientId();
+        Optional<OAuthAppDO> oAuthAppDO = TokenMgtUtil.getOAuthApp(clientId);
+        if (!oAuthAppDO.isPresent()) {
+            throw new IdentityOAuth2Exception("OAuth App not found for Client Id: " + clientId);
+        }
+        if (!isRenewRefreshToken(oAuthAppDO.get().getRenewRefreshTokenEnabled())) {
+            // The same refresh token is reused when refresh token renewal is disabled. Hence, it is not locked.
+            return true;
+        }
+        // The lock id is derived from the refresh token, so only one request can add the invalid token entry.
+        String lockId = UUID.nameUUIDFromBytes((REFRESH_TOKEN_LOCK_ID_PREFIX + clientId + ":"
+                + validationBean.getRefreshToken()).getBytes(StandardCharsets.UTF_8)).toString();
+        long tokenExpirationTime = validationBean.getIssuedTime().getTime()
+                + validationBean.getValidityPeriodInMillis();
+        boolean locked = ServiceReferenceHolder.getInstance().getInvalidTokenPersistenceService()
+                .addInvalidTokenIfAbsent(lockId, validationBean.getRefreshToken(), clientId, tokenExpirationTime);
+        if (locked) {
+            tokReqMsgCtx.addProperty(REFRESH_TOKEN_LOCK_ID, lockId);
+        } else if (log.isDebugEnabled()) {
+            log.debug(String.format("Refresh token of client id: %s is already used by another refresh grant "
+                    + "request.", clientId));
+        }
+        return locked;
+    }
+
+    @Override
+    public void unlockRefreshToken(OAuthTokenReqMessageContext tokReqMsgCtx,
+                                   RefreshTokenValidationDataDO validationBean, String userStoreDomain) {
+
+        if (isPersistedRefreshToken(validationBean)) {
+            persistedRefreshTokenGrantProcessor.unlockRefreshToken(tokReqMsgCtx, validationBean, userStoreDomain);
+            return;
+        }
+        String lockId = (String) tokReqMsgCtx.getProperty(REFRESH_TOKEN_LOCK_ID);
+        if (lockId == null) {
+            return;
+        }
+        try {
+            ServiceReferenceHolder.getInstance().getInvalidTokenPersistenceService().removeInvalidToken(lockId);
+            if (log.isDebugEnabled()) {
+                log.debug("Released the refresh token lock with id: " + lockId);
+            }
+        } catch (IdentityOAuth2Exception e) {
+            log.warn("Error while releasing the refresh token lock with id: " + lockId + ". The refresh token "
+                    + "cannot be used again.", e);
+        }
+    }
+
+    private boolean isPersistedRefreshToken(RefreshTokenValidationDataDO validationBean) {
+
+        Object isPersisted = validationBean.getProperty(PersistenceConstants.IS_PERSISTED);
+        return isPersisted != null && (boolean) isPersisted;
     }
 
     /**
