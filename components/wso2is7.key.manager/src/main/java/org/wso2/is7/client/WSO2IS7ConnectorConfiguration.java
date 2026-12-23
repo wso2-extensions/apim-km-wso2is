@@ -1,12 +1,12 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (http://www.wso2.org) All Rights Reserved.
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
  *
- *    http://www.apache.org/licenses/LICENSE-2.0
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
@@ -83,6 +83,12 @@ public class WSO2IS7ConnectorConfiguration implements KeyManagerConnectorConfigu
                 "Enable User Schema Caching", "checkbox",
                 "Enable user schema caching, corresponding to the user schemas defined in IS 7.x",
                 "Enable", false, false, Collections.singletonList("Enable"), false));
+        configurationDtoList.add(new ConfigurationDto("omit_roles_in_scope_list",
+                "Omit Roles in Scope List", "checkbox",
+                "Return scopes without their roles when the full scope list is read from WSO2 Identity Server 7, "
+                        + "so that every role does not have to be read. Keep this disabled if a customization "
+                        + "reads roles from the scope list.",
+                false, false, false, Collections.singletonList("Enable"), false));
         configurationDtoList.add(new ConfigurationDto(
                 WSO2IS7KeyManagerConstants.ConnectorConfigurationConstants.ENABLE_SCOPE_MANAGEMENT_BY_ID,
                 "Manage scopes using the scope ID", "checkbox",

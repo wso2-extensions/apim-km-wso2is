@@ -1,12 +1,12 @@
 /*
- * Copyright (c) 2024, WSO2 LLC. (http://www.wso2.org) All Rights Reserved.
+ * Copyright (c) 2024-2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
  *
- *    http://www.apache.org/licenses/LICENSE-2.0
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing,
  * software distributed under the License is distributed on an
@@ -146,6 +146,7 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
     private static final String API_RESOURCE_MANAGEMENT_ENDPOINT = "api_resource_management_endpoint";
     private static final String IS7_ROLES_ENDPOINT = "is7_roles_endpoint";
     private static final String ENABLE_ROLES_CREATION = "enable_roles_creation";
+    private static final String OMIT_ROLES_IN_SCOPE_LIST = "omit_roles_in_scope_list";
     private static final String GRANT_TYPE_VALUE = "client_credentials";
     private static final String DEFAULT_OAUTH_2_RESOURCE_NAME = "User-defined OAuth2 Resource";
     private static final String DEFAULT_OAUTH_2_RESOURCE_DESCRIPTION = "This is Default OAuth2 Resource Representation";
@@ -155,6 +156,9 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
     private static final String SCIM_RESOURCES = "Resources";
     private static final String SCIM_TOTAL_RESULTS = "totalResults";
     private static final int ROLES_SEARCH_PAGE_SIZE = 100;
+    private static final String SCIM_ATTRIBUTES = "attributes";
+    // Role attributes read from role search results. "id" is always returned by SCIM.
+    private static final String[] ROLES_SEARCH_ATTRIBUTES = {"displayName", "permissions"};
     private static final String CLAIM_MAPPINGS_CONFIG_PARAMETER = "claim_mappings";
     private static final String REMOTE_CLAIM = "remoteClaim";
     private static final String LOCAL_CLAIM = "localClaim";
@@ -176,6 +180,7 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
     private static final String TLS_V1_3 = "TLSv1.3";
 
     private boolean enableRoleCreation = false;
+    private boolean omitRolesInScopeList = false;
     private boolean manageScopesById = false;
 
     private WSO2IS7DCRClient wso2IS7DCRClient;
@@ -946,6 +951,9 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
 
         if (configuration.getParameter(ENABLE_ROLES_CREATION) instanceof Boolean) {
             enableRoleCreation = (Boolean) configuration.getParameter(ENABLE_ROLES_CREATION);
+        }
+        if (configuration.getParameter(OMIT_ROLES_IN_SCOPE_LIST) instanceof Boolean) {
+            omitRolesInScopeList = (Boolean) configuration.getParameter(OMIT_ROLES_IN_SCOPE_LIST);
         }
         Object passThroughUnmappedScim2ClaimsConfig = configuration.getParameter(
                 WSO2IS7KeyManagerConstants.ConnectorConfigurationConstants.PASS_THROUGH_UNMAPPED_SCIM2_CLAIMS);
@@ -1723,23 +1731,10 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
         if (wso2IS7APIResourceId != null) {
             try {
                 JsonArray scopes = wso2IS7APIResourceManagementClient.getAPIResourceScopes(wso2IS7APIResourceId);
-                JsonArray allRoles = searchRoles(null);
                 for (JsonElement scope : scopes) {
                     JsonObject scopeJsonObject = scope.getAsJsonObject();
-                    String scopeName = scopeJsonObject.get("name").getAsString();
-                    if (name.equals(scopeName)) {
-                        String scopeDisplayName = scopeJsonObject.get("displayName").getAsString();
-
-                        Scope foundScope = new Scope();
-                        foundScope.setKey(scopeName);
-                        foundScope.setName(scopeDisplayName);
-                        foundScope.setDescription(scopeJsonObject.get("description") != null ?
-                                scopeJsonObject.get("description").getAsString() :
-                                StringUtils.EMPTY);
-                        List<String> is7ScopeRoles = getWSO2IS7RolesHavingScope(scopeName, allRoles);
-                        List<String> apimRoles = getAPIMRolesFromIS7Roles(is7ScopeRoles);
-                        foundScope.setRoles(String.join(",", apimRoles));
-                        return foundScope;
+                    if (name.equals(scopeJsonObject.get("name").getAsString())) {
+                        return buildScopeWithRoles(scopeJsonObject, searchRoles(null));
                     }
                 }
             } catch (KeyManagerClientException e) {
@@ -1750,7 +1745,29 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
     }
 
     /**
+     * Builds a {@link Scope} from the given WSO2 IS7 API resource scope, with the APIM roles that hold the scope.
+     *
+     * @param scopeJsonObject   WSO2 IS7 API resource scope.
+     * @param allRoles          All WSO2 IS7 roles, as returned by {@link #searchRoles(String)} with a null filter.
+     * @return                  Scope with its key, display name, description and APIM roles.
+     */
+    private Scope buildScopeWithRoles(JsonObject scopeJsonObject, JsonArray allRoles) {
+
+        String scopeName = scopeJsonObject.get("name").getAsString();
+        Scope scope = new Scope();
+        scope.setKey(scopeName);
+        scope.setName(scopeJsonObject.get("displayName").getAsString());
+        scope.setDescription(scopeJsonObject.get("description") != null ?
+                scopeJsonObject.get("description").getAsString() :
+                StringUtils.EMPTY);
+        List<String> is7ScopeRoles = getWSO2IS7RolesHavingScope(scopeName, allRoles);
+        scope.setRoles(String.join(",", getAPIMRolesFromIS7Roles(is7ScopeRoles)));
+        return scope;
+    }
+
+    /**
      * Searches for WSO2 IS7 roles with the given filter, paging through all result pages.
+     * Only the role attributes the connector reads are requested (see {@link #ROLES_SEARCH_ATTRIBUTES}).
      * @param filter                        Filter to search for roles.
      * @return                              All matching roles, never null.
      * @throws KeyManagerClientException    Failed to search for roles.
@@ -1769,6 +1786,11 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
             }
             payload.addProperty(SCIM_START_INDEX, startIndex);
             payload.addProperty(SCIM_COUNT, ROLES_SEARCH_PAGE_SIZE);
+            JsonArray attributes = new JsonArray();
+            for (String attribute : ROLES_SEARCH_ATTRIBUTES) {
+                attributes.add(attribute);
+            }
+            payload.add(SCIM_ATTRIBUTES, attributes);
             JsonObject rolesResponse = wso2IS7SCIMRolesClient.searchRoles(payload);
             if (rolesResponse == null || !rolesResponse.has(SCIM_RESOURCES)
                     || !rolesResponse.get(SCIM_RESOURCES).isJsonArray()) {
@@ -1848,6 +1870,11 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
      * Copied from AMDefaultKeyManagerImpl.
      * This method will be used to retrieve all the scopes available in the authorization server for the given tenant
      * domain.
+     * <p>
+     * Each scope carries the names of the WSO2 IS7 roles that hold it. Resolving them needs a full SCIM2 role listing,
+     * which pages through every role in WSO2 IS7. When the "omit_roles_in_scope_list" connector configuration is
+     * enabled, roles are not set on the returned scopes and no roles are read. API Manager itself uses this method
+     * only to check whether a scope key exists.
      *
      * @return Mapping of Scope object to scope key
      * @throws APIManagementException if an error occurs while getting scopes list
@@ -1862,8 +1889,7 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
         }
         try {
             JsonArray scopesResponse = wso2IS7APIResourceManagementClient.getAPIResourceScopes(wso2IS7APIResourceId);
-            JsonArray allRoles = searchRoles(null);
-
+            JsonArray allRoles = omitRolesInScopeList || scopesResponse.size() == 0 ? null : searchRoles(null);
             for (JsonElement scopeJsonElement : scopesResponse) {
                 String scopeName = scopeJsonElement.getAsJsonObject().get("name").getAsString();
                 Scope scope = new Scope();
@@ -1872,7 +1898,9 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
                 scope.setDescription(scopeJsonElement.getAsJsonObject().get("description") != null ?
                         scopeJsonElement.getAsJsonObject().get("description").getAsString() :
                         StringUtils.EMPTY);
-                scope.setRoles(String.join(",", getWSO2IS7RolesHavingScope(scopeName, allRoles)));
+                if (allRoles != null) {
+                    scope.setRoles(String.join(",", getWSO2IS7RolesHavingScope(scopeName, allRoles)));
+                }
                 scopes.put(scopeName, scope);
             }
         } catch (KeyManagerClientException e) {
@@ -2069,8 +2097,34 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
     @Override
     public void validateScopes(Set<Scope> scopes) throws APIManagementException {
 
+        if (scopes == null || scopes.isEmpty()) {
+            return;
+        }
+        Map<String, JsonObject> is7ScopesByName = new HashMap<>();
+        JsonArray allRoles = null;
+        String wso2IS7APIResourceId = getWSO2IS7APIResourceId();
+        if (wso2IS7APIResourceId != null) {
+            try {
+                for (JsonElement is7Scope : wso2IS7APIResourceManagementClient
+                        .getAPIResourceScopes(wso2IS7APIResourceId)) {
+                    JsonObject is7ScopeJsonObject = is7Scope.getAsJsonObject();
+                    is7ScopesByName.put(is7ScopeJsonObject.get("name").getAsString(), is7ScopeJsonObject);
+                }
+                boolean anyScopeFound = scopes.stream().anyMatch(s -> is7ScopesByName.containsKey(s.getKey()));
+                if (anyScopeFound) {
+                    allRoles = searchRoles(null);
+                }
+            } catch (KeyManagerClientException e) {
+                handleException("Error occurred while validating scopes", e);
+            }
+        }
         for (Scope scope : scopes) {
-            Scope sharedScope = getScopeByName(scope.getKey());
+            JsonObject is7Scope = is7ScopesByName.get(scope.getKey());
+            if (is7Scope == null) {
+                throw new APIManagementException("Scope: " + scope.getKey() + " is not found in WSO2 IS7 API Resource: "
+                        + DEFAULT_OAUTH_2_RESOURCE_IDENTIFIER);
+            }
+            Scope sharedScope = buildScopeWithRoles(is7Scope, allRoles);
             scope.setName(sharedScope.getName());
             scope.setDescription(sharedScope.getDescription());
             scope.setRoles(sharedScope.getRoles());
