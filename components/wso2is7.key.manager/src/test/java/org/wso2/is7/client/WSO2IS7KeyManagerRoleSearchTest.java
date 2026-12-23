@@ -25,6 +25,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.wso2.carbon.apimgt.api.APIManagementException;
+import org.wso2.carbon.apimgt.api.model.ConfigurationDto;
 import org.wso2.carbon.apimgt.api.model.Scope;
 import org.wso2.carbon.apimgt.impl.kmclient.KeyManagerClientException;
 import org.wso2.is7.client.model.WSO2IS7APIResourceManagementClient;
@@ -253,8 +254,9 @@ public class WSO2IS7KeyManagerRoleSearchTest {
     }
 
     @Test
-    public void testGetAllScopesReturnsScopesWithoutSearchingRoles() throws Exception {
+    public void testGetAllScopesWithRolesOmittedReturnsScopesWithoutSearchingRoles() throws Exception {
         useScopeResource();
+        setField("omitRolesInScopeList", true);
 
         Map<String, Scope> scopes = keyManager.getAllScopes();
 
@@ -429,8 +431,9 @@ public class WSO2IS7KeyManagerRoleSearchTest {
     }
 
     @Test
-    public void testGetAllScopesReturnsEveryScopeWithoutRoles() throws Exception {
+    public void testGetAllScopesWithRolesOmittedReturnsEveryScopeWithoutRoles() throws Exception {
         useScopeResource(OTHER_SCOPE);
+        setField("omitRolesInScopeList", true);
 
         Map<String, Scope> scopes = keyManager.getAllScopes();
 
@@ -441,6 +444,57 @@ public class WSO2IS7KeyManagerRoleSearchTest {
         assertNull(scopes.get(SCOPE).getRoles());
         assertNull(scopes.get(OTHER_SCOPE).getRoles());
         verify(rolesClient, never()).searchRoles(any(JsonObject.class));
+    }
+
+    @Test
+    public void testGetAllScopesIncludesWSO2IS7RolesByDefault() throws Exception {
+        useScopeResource(OTHER_SCOPE);
+
+        Map<String, Scope> scopes = keyManager.getAllScopes();
+
+        assertEquals(2, scopes.size());
+        // WSO2 IS7 role names, including the role beyond the first page, as before roles could be omitted.
+        assertEquals("testrole110,testrole005", scopes.get(SCOPE).getRoles());
+        assertEquals("", scopes.get(OTHER_SCOPE).getRoles());
+        // One full role read (2 pages) for all scopes.
+        ArgumentCaptor<JsonObject> payloads = ArgumentCaptor.forClass(JsonObject.class);
+        verify(rolesClient, times(2)).searchRoles(payloads.capture());
+        for (JsonObject payload : payloads.getAllValues()) {
+            assertTrue(!payload.has("filter"));
+        }
+    }
+
+    @Test
+    public void testGetAllScopesWithNoScopesDoesNotSearchRoles() throws Exception {
+        WSO2IS7APIResourceManagementClient apiResourceClient = useScopeResource();
+        when(apiResourceClient.getAPIResourceScopes("resource-id")).thenReturn(new JsonArray());
+
+        assertTrue(keyManager.getAllScopes().isEmpty());
+        verify(rolesClient, never()).searchRoles(any(JsonObject.class));
+    }
+
+    @Test(expected = APIManagementException.class)
+    public void testGetAllScopesWhenRoleSearchFailsThrows() throws Exception {
+        useScopeResource();
+        when(rolesClient.searchRoles(any(JsonObject.class)))
+                .thenThrow(new KeyManagerClientException("Role search failed"));
+
+        keyManager.getAllScopes();
+    }
+
+    @Test
+    public void testOmitRolesInScopeListIsAnUncheckedConnectionConfiguration() {
+        ConfigurationDto omitRoles = null;
+        for (ConfigurationDto configuration : new WSO2IS7ConnectorConfiguration().getConnectionConfigurations()) {
+            if ("omit_roles_in_scope_list".equals(configuration.getName())) {
+                omitRoles = configuration;
+            }
+        }
+
+        assertTrue(omitRoles != null);
+        assertEquals("checkbox", omitRoles.getType());
+        assertEquals(Boolean.FALSE, omitRoles.getDefaultValue());
+        assertTrue(!omitRoles.isRequired());
     }
 
     @Test

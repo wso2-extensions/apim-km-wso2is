@@ -146,6 +146,7 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
     private static final String API_RESOURCE_MANAGEMENT_ENDPOINT = "api_resource_management_endpoint";
     private static final String IS7_ROLES_ENDPOINT = "is7_roles_endpoint";
     private static final String ENABLE_ROLES_CREATION = "enable_roles_creation";
+    private static final String OMIT_ROLES_IN_SCOPE_LIST = "omit_roles_in_scope_list";
     private static final String GRANT_TYPE_VALUE = "client_credentials";
     private static final String DEFAULT_OAUTH_2_RESOURCE_NAME = "User-defined OAuth2 Resource";
     private static final String DEFAULT_OAUTH_2_RESOURCE_DESCRIPTION = "This is Default OAuth2 Resource Representation";
@@ -179,6 +180,7 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
     private static final String TLS_V1_3 = "TLSv1.3";
 
     private boolean enableRoleCreation = false;
+    private boolean omitRolesInScopeList = false;
     private boolean manageScopesById = false;
 
     private WSO2IS7DCRClient wso2IS7DCRClient;
@@ -949,6 +951,9 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
 
         if (configuration.getParameter(ENABLE_ROLES_CREATION) instanceof Boolean) {
             enableRoleCreation = (Boolean) configuration.getParameter(ENABLE_ROLES_CREATION);
+        }
+        if (configuration.getParameter(OMIT_ROLES_IN_SCOPE_LIST) instanceof Boolean) {
+            omitRolesInScopeList = (Boolean) configuration.getParameter(OMIT_ROLES_IN_SCOPE_LIST);
         }
         Object passThroughUnmappedScim2ClaimsConfig = configuration.getParameter(
                 WSO2IS7KeyManagerConstants.ConnectorConfigurationConstants.PASS_THROUGH_UNMAPPED_SCIM2_CLAIMS);
@@ -1866,9 +1871,10 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
      * This method will be used to retrieve all the scopes available in the authorization server for the given tenant
      * domain.
      * <p>
-     * Role bindings of the scopes are not resolved (roles are not set on the returned scopes). Resolving them needs a
-     * full SCIM2 role listing, which pages through every role in WSO2 IS7, and API Manager uses this method only to
-     * check whether a scope key exists.
+     * Each scope carries the names of the WSO2 IS7 roles that hold it. Resolving them needs a full SCIM2 role listing,
+     * which pages through every role in WSO2 IS7. When the "omit_roles_in_scope_list" connector configuration is
+     * enabled, roles are not set on the returned scopes and no roles are read. API Manager itself uses this method
+     * only to check whether a scope key exists.
      *
      * @return Mapping of Scope object to scope key
      * @throws APIManagementException if an error occurs while getting scopes list
@@ -1883,6 +1889,7 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
         }
         try {
             JsonArray scopesResponse = wso2IS7APIResourceManagementClient.getAPIResourceScopes(wso2IS7APIResourceId);
+            JsonArray allRoles = omitRolesInScopeList || scopesResponse.size() == 0 ? null : searchRoles(null);
             for (JsonElement scopeJsonElement : scopesResponse) {
                 String scopeName = scopeJsonElement.getAsJsonObject().get("name").getAsString();
                 Scope scope = new Scope();
@@ -1891,6 +1898,9 @@ public class WSO2IS7KeyManager extends AbstractKeyManager {
                 scope.setDescription(scopeJsonElement.getAsJsonObject().get("description") != null ?
                         scopeJsonElement.getAsJsonObject().get("description").getAsString() :
                         StringUtils.EMPTY);
+                if (allRoles != null) {
+                    scope.setRoles(String.join(",", getWSO2IS7RolesHavingScope(scopeName, allRoles)));
+                }
                 scopes.put(scopeName, scope);
             }
         } catch (KeyManagerClientException e) {
